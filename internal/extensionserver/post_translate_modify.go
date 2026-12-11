@@ -37,6 +37,7 @@ import (
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/controller"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
 
@@ -571,17 +572,24 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 			if len(httpRouteRule.BackendRefs) > 0 {
 				backendRefIndex := 0
 				if clusterName.backendRefIndex != noBackendRefIndex {
-					backendRefIndex = clusterName.backendRefIndex
+					var ok bool
+					if backendRefIndex, ok = s.aiGatewayRouteBackendRefIndex(ctx, cluster.Name, aigwRoute.Namespace, httpRouteRule, clusterName.backendRefIndex); !ok {
+						break
+					}
 				}
 				backendRef := httpRouteRule.BackendRefs[backendRefIndex]
 				setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
 			}
 		case clusterName.backendRefIndex != noBackendRefIndex:
-			backendRef := httpRouteRule.BackendRefs[clusterName.backendRefIndex]
+			backendRefIndex, ok := s.aiGatewayRouteBackendRefIndex(ctx, cluster.Name, aigwRoute.Namespace, httpRouteRule, clusterName.backendRefIndex)
+			if !ok {
+				break
+			}
+			backendRef := httpRouteRule.BackendRefs[backendRefIndex]
 			for _, endpoints := range cluster.LoadAssignment.Endpoints {
 				s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
 				for _, endpoint := range endpoints.LbEndpoints {
-					setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, clusterName.backendRefIndex)
+					setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
 					stampUpstreamHostMetadata(endpoint)
 				}
 			}
@@ -645,6 +653,16 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	}
 
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
+}
+
+func (s *Server) aiGatewayRouteBackendRefIndex(ctx context.Context, clusterName, routeNamespace string, rule *aigv1b1.AIGatewayRouteRule, httpRouteBackendRefIndex int) (int, bool) {
+	indices := controller.HTTPRouteBackendRefIndices(ctx, s.k8sClient, routeNamespace, rule.BackendRefs)
+	if httpRouteBackendRefIndex >= len(indices) {
+		s.log.Info("HTTPRoute backend index has no matching AIGatewayRoute backendRef",
+			"cluster_name", clusterName, "backend_index", httpRouteBackendRefIndex, "kept_backend_refs", len(indices))
+		return 0, false
+	}
+	return indices[httpRouteBackendRefIndex], true
 }
 
 // gatewaysOfAISnapshot returns the Gateways owning a snapshot with AI Gateway clusters.

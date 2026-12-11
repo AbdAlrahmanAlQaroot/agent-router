@@ -877,13 +877,23 @@ func (c *AIGatewayRouteController) validateAndGetBackend(
 	aiGatewayRoute *aigv1b1.AIGatewayRoute,
 	backendRef *aigv1b1.AIGatewayRouteRuleBackendRef,
 ) (*aigv1b1.AIServiceBackend, error) {
-	backendNamespace := backendRef.GetNamespace(aiGatewayRoute.Namespace)
+	return validateAndGetAIServiceBackend(ctx, c.client, c.referenceGrantValidator, aiGatewayRoute.Namespace, backendRef)
+}
+
+func validateAndGetAIServiceBackend(
+	ctx context.Context,
+	c client.Client,
+	validator *referenceGrantValidator,
+	routeNamespace string,
+	backendRef *aigv1b1.AIGatewayRouteRuleBackendRef,
+) (*aigv1b1.AIServiceBackend, error) {
+	backendNamespace := backendRef.GetNamespace(routeNamespace)
 
 	// Validate cross-namespace reference if applicable
-	if backendRef.IsCrossNamespace(aiGatewayRoute.Namespace) {
-		if err := c.referenceGrantValidator.validateAIServiceBackendReference(
+	if backendRef.IsCrossNamespace(routeNamespace) {
+		if err := validator.validateAIServiceBackendReference(
 			ctx,
-			aiGatewayRoute.Namespace,
+			routeNamespace,
 			backendNamespace,
 			backendRef.Name,
 		); err != nil {
@@ -892,12 +902,36 @@ func (c *AIGatewayRouteController) validateAndGetBackend(
 	}
 
 	// Get the backend
-	backend, err := c.backend(ctx, backendNamespace, backendRef.Name)
-	if err != nil {
+	backend := &aigv1b1.AIServiceBackend{}
+	if err := c.Get(ctx, client.ObjectKey{Name: backendRef.Name, Namespace: backendNamespace}, backend); err != nil {
 		return nil, fmt.Errorf("AIServiceBackend %s.%s not found", backendRef.Name, backendNamespace)
 	}
 
 	return backend, nil
+}
+
+func HTTPRouteBackendRefIndices(
+	ctx context.Context,
+	c client.Client,
+	routeNamespace string,
+	backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef,
+) []int {
+	validator := newReferenceGrantValidator(c)
+	indices := make([]int, 0, len(backendRefs))
+	for i := range backendRefs {
+		br := &backendRefs[i]
+		if br.IsInferencePool() {
+			if br.IsCrossNamespace(routeNamespace) {
+				if err := validator.validateInferencePoolReference(ctx, routeNamespace, br.GetNamespace(routeNamespace), br.Name); err != nil {
+					continue
+				}
+			}
+		} else if _, err := validateAndGetAIServiceBackend(ctx, c, validator, routeNamespace, br); err != nil {
+			continue
+		}
+		indices = append(indices, i)
+	}
+	return indices
 }
 
 // updateAIGatewayRouteStatus updates the status of the AIGatewayRoute.

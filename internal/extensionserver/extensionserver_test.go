@@ -723,6 +723,11 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 				},
 			}}},
 		}))
+		for _, name := range []string{"primary", "fallback"} {
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			}))
+		}
 		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		return s
@@ -757,6 +762,86 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 			internalapi.PerRouteRuleRefBackendName("ns", "primary", "myroute", 0, 0))
 		require.Contains(t, cluster.TypedExtensionProtocolOptions, "envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
 	})
+}
+
+func TestMaybeModifyClusterPerBackendClusterAfterLeftOutBackendRef(t *testing.T) {
+	newServer := func(t *testing.T, leftOut *aigv1b1.AIGatewayRouteRuleBackendRef, createLeftOut bool) *Server {
+		t.Helper()
+		c := newFakeClient()
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "ns"},
+			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{*leftOut, {Name: "a"}, {Name: "b"}},
+			}}},
+		}))
+		for _, name := range []string{"a", "b"} {
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			}))
+		}
+		if createLeftOut {
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: leftOut.Name, Namespace: leftOut.GetNamespace("ns")},
+			}))
+		}
+		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		require.NoError(t, err)
+		return s
+	}
+
+	backendName := func(metadata *corev3.Metadata) string {
+		return metadata.GetFilterMetadata()[internalapi.InternalEndpointMetadataNamespace].GetFields()[internalapi.InternalMetadataBackendNameKey].GetStringValue()
+	}
+
+	for _, tc := range []struct {
+		name          string
+		leftOut       aigv1b1.AIGatewayRouteRuleBackendRef
+		createLeftOut bool
+	}{
+		{name: "missing AIServiceBackend", leftOut: aigv1b1.AIGatewayRouteRuleBackendRef{Name: "x"}},
+		{
+			name:          "cross-namespace without ReferenceGrant",
+			leftOut:       aigv1b1.AIGatewayRouteRuleBackendRef{Name: "x", Namespace: ptr.To[gwapiv1.Namespace]("other")},
+			createLeftOut: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("endpoints", func(t *testing.T) {
+				s := newServer(t, &tc.leftOut, tc.createLeftOut)
+				for i, name := range []string{"a", "b"} {
+					cluster := &clusterv3.Cluster{
+						Name: fmt.Sprintf("httproute/ns/myroute/rule/0/backend/%d", i),
+						LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{{
+							LbEndpoints: []*endpointv3.LbEndpoint{{}},
+						}}},
+					}
+					require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+					require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", name, "myroute", 0, i+1),
+						backendName(cluster.LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata))
+				}
+			})
+			t.Run("EDS-managed endpoints", func(t *testing.T) {
+				s := newServer(t, &tc.leftOut, tc.createLeftOut)
+				for i, name := range []string{"a", "b"} {
+					cluster := &clusterv3.Cluster{Name: fmt.Sprintf("httproute/ns/myroute/rule/0/backend/%d", i)}
+					require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+					require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", name, "myroute", 0, i+1),
+						backendName(cluster.Metadata))
+				}
+			})
+			t.Run("index past the kept backendRefs", func(t *testing.T) {
+				s := newServer(t, &tc.leftOut, tc.createLeftOut)
+				cluster := &clusterv3.Cluster{
+					Name: "httproute/ns/myroute/rule/0/backend/2",
+					LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{{
+						LbEndpoints: []*endpointv3.LbEndpoint{{}},
+					}}},
+				}
+				require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+				require.Empty(t, backendName(cluster.LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata))
+			})
+		})
+	}
 }
 
 // Helper function to create an InferencePool ExtensionResource.
